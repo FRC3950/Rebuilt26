@@ -8,8 +8,8 @@
       },
       "prevControl": null,
       "nextControl": {
-        "x": 7.533209250184912,
-        "y": 7.151449819711538
+        "x": 7.55484397069209,
+        "y": 7.372185127560028
       },
       "isLocked": false,
       "linkedName": "Neutral FirstSwipe"
@@ -48,7 +48,7 @@
   "folder": null,
   "idealStartingState": {
     "velocity": 0.0,
-    "rotation": -69.8122193481865
+    "rotation": -87.42280443607729
   },
   "useDefaultConstraints": true
 }
