@@ -3,32 +3,37 @@
   "waypoints": [
     {
       "anchor": {
-        "x": 4.144013729659764,
-        "y": 7.383734398113905
+        "x": 3.073309608540926,
+        "y": 7.3757295373665475
       },
       "prevControl": null,
       "nextControl": {
-        "x": 6.4011363951553255,
-        "y": 7.395264769785502
+        "x": 6.6668801897983405,
+        "y": 7.676986951364176
       },
       "isLocked": false,
       "linkedName": "NorthTrench Shoot"
     },
     {
       "anchor": {
-        "x": 5.878810558431954,
-        "y": 5.100144288553994
+        "x": 7.8073546856465015,
+        "y": 5.008706998813759
       },
       "prevControl": {
-        "x": 5.969271565273669,
-        "y": 7.111355572762574
+        "x": 7.1833214709371305,
+        "y": 6.977639383155397
       },
       "nextControl": null,
       "isLocked": false,
       "linkedName": "Neutral SecondSwipe"
     }
   ],
-  "rotationTargets": [],
+  "rotationTargets": [
+    {
+      "waypointRelativePos": 0.09077598828696869,
+      "rotationDegrees": 0.0
+    }
+  ],
   "constraintZones": [],
   "pointTowardsZones": [],
   "eventMarkers": [
@@ -55,7 +60,7 @@
   "folder": null,
   "idealStartingState": {
     "velocity": 0,
-    "rotation": 0.0
+    "rotation": -62.83501494266807
   },
   "useDefaultConstraints": true
 }
