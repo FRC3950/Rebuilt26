@@ -4,154 +4,239 @@ import static frc.robot.Constants.SubsystemConstants.Turret.*;
 
 import com.ctre.phoenix6.CANBus;
 import com.ctre.phoenix6.configs.TalonFXConfiguration;
+import com.ctre.phoenix6.hardware.CANcoder;
 import com.revrobotics.servohub.ServoChannel;
 import edu.wpi.first.math.MathUtil;
+import edu.wpi.first.math.geometry.Pose3d;
 import edu.wpi.first.math.geometry.Rotation2d;
+import edu.wpi.first.math.geometry.Rotation3d;
+import edu.wpi.first.math.geometry.Translation2d;
+import edu.wpi.first.math.util.Units;
+import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.SubsystemBase;
+import frc.robot.Constants;
 import frc.robot.subsystems.turret.turret_base.Azimuth;
-import frc.robot.subsystems.turret.turret_base.Azimuth.LimitSwitchChannel;
 import frc.robot.subsystems.turret.turret_base.Flywheels;
 import frc.robot.subsystems.turret.turret_base.Hood;
+import java.util.function.BooleanSupplier;
 import org.littletonrobotics.junction.AutoLogOutput;
 
 public class Turret extends SubsystemBase {
+  private static final double ANGLE_WRAP_DEGREES = 360.0;
+
   private final Hood hood;
   private final Flywheels flywheels;
   private final Azimuth azimuth;
-  private boolean hoodSafetyForcedDown = false;
+  private final String disableKey;
+  private final double minAzimuthControlAngleDeg;
+  private final double maxAzimuthControlAngleDeg;
+  private BooleanSupplier bothTurretsReady = () -> false;
+
+  private static boolean lockedIn = false;
 
   // private final Mechanism2d mechanism;
   // private final MechanismRoot2d mechRoot;
   // private final MechanismLigament2d turretLigament;
 
   public Turret(
-      int azimuthID,
+      String name,
+      int azimuthMotorId,
       TalonFXConfiguration azimuthConfig,
-      LimitSwitchChannel limitSwitchChannel,
+      double minAzimuthControlAngleDeg,
+      double maxAzimuthControlAngleDeg,
+      CANcoder azimuthEncoder,
+      double azimuthEncoderOffsetRotations,
+      double startupCenterDeg,
       ServoChannel.ChannelId hoodChannelId,
       int flywheelID,
       TalonFXConfiguration flywheelConfig,
       int flywheelFollowerID,
       CANBus canbus) {
+    setName(name);
+    disableKey = name + "/Disable";
+    SmartDashboard.setDefaultBoolean(disableKey, false);
+    this.minAzimuthControlAngleDeg = minAzimuthControlAngleDeg;
+    this.maxAzimuthControlAngleDeg = maxAzimuthControlAngleDeg;
     hood = new Hood(hoodChannelId);
     flywheels = new Flywheels(flywheelID, flywheelConfig, flywheelFollowerID, canbus);
-    azimuth = new Azimuth(azimuthID, azimuthConfig, canbus, limitSwitchChannel);
-    azimuth.zeroMotorPosition();
-    flywheels.zeroPosition();
-
-    // mechanism = new Mechanism2d(3, 3);
-    // mechRoot = mechanism.getRoot("TurretRoot", 1.5, 1.5);
-    // turretLigament =
-    //     mechRoot.append(new MechanismLigament2d("Turret", 0.5, 0, 6, new
-    // Color8Bit(Color.kBlue)));
-    // SmartDashboard.putData("Turret Mechanism", mechanism);
+    azimuth =
+        new Azimuth(
+            azimuthMotorId,
+            azimuthConfig,
+            canbus,
+            azimuthEncoder,
+            azimuthEncoderOffsetRotations,
+            startupCenterDeg,
+            minAzimuthControlAngleDeg,
+            maxAzimuthControlAngleDeg);
+    if (isDisabledBySwitch()) {
+      stop();
+    }
   }
 
-  public void zeroEncoders() {
-    azimuth.zeroMotorPosition();
-    flywheels.zeroPosition();
+  /** Returns the live turret pose with robot-relative translation and measured azimuth. */
+  public Pose3d getRobotPose3d(Translation2d robotToTurret) {
+    return new Pose3d(
+        robotToTurret.getX(),
+        robotToTurret.getY(),
+        0.325,
+        new Rotation3d(0.0, 0.0, Units.degreesToRadians(getVisualizationAngleDeg())));
   }
 
-  @Override
-  public void periodic() {
-    // turretLigament.setAngle(azimuth.getMotorAngleDeg());
-    azimuth.syncMotorPositionToLimitSwitchIfTriggered();
-    hood.periodic();
+  private double getVisualizationAngleDeg() {
+    return Constants.currentMode == Constants.Mode.SIM
+        ? azimuth.getSetpointDeg()
+        : azimuth.getMotorAngleDeg();
   }
 
   public void runSetpoints(Rotation2d turretAngleRobot, double hoodAngleDeg, double flywheelSpeed) {
+    if (isDisabledBySwitch() || !bothTurretsReady.getAsBoolean()) {
+      stop();
+      return;
+    }
+    double referenceAngleDeg = azimuth.getWrapReferenceAngleDeg();
+    if (!Double.isFinite(referenceAngleDeg)) {
+      // Retry next scheduler tick without issuing targets from invalid startup feedback.
+      stop();
+      return;
+    }
     double targetAzimuthDegrees = turretAngleRobot.getDegrees();
-    double currentAzimuthDegrees = azimuth.getMotorAngleDeg();
-
-    double deltaDegrees =
-        MathUtil.inputModulus(
-            targetAzimuthDegrees - currentAzimuthDegrees, minAzimuthAngle, maxAzimuthAngle);
-    double setpointDegrees = currentAzimuthDegrees + deltaDegrees;
+    double setpointDegrees =
+        selectSafeSetpointDegrees(
+            targetAzimuthDegrees,
+            referenceAngleDeg,
+            minAzimuthControlAngleDeg,
+            maxAzimuthControlAngleDeg);
     double clampedHoodAngleDeg = MathUtil.clamp(hoodAngleDeg, minHoodAngle, maxHoodAngle);
 
     azimuth.setTargetAngleDeg(setpointDegrees);
-    if (hoodSafetyForcedDown) {
-      hood.hoodDown();
-    } else {
-      hood.setAngleDeg(clampedHoodAngleDeg);
-    }
+    hood.setAngleDeg(clampedHoodAngleDeg);
     flywheels.setTargetRps(flywheelSpeed);
-  }
-
-  public void setHoodSafetyForcedDown(boolean enabled) {
-    hoodSafetyForcedDown = enabled;
   }
 
   public void runAutoTarget(GetAdjustedShot.ShootingParameters params) {
     runSetpoints(params.turretAngle(), params.hoodAngleDeg(), params.flywheelSpeed());
   }
 
-  public static boolean isManualStickActive(double stickX, double stickY, double deadband) {
-    return Math.hypot(stickX, stickY) > deadband;
+  public void runZeroAzimuthTarget(GetAdjustedShot.ShootingParameters params) {
+    runSetpoints(Rotation2d.fromDegrees(-135), params.hoodAngleDeg(), params.flywheelSpeed());
   }
 
-  public static Rotation2d getFieldHeadingFromStick(double stickX, double stickY) {
-    // Operator "forward" is fixed to +X in the WPILib field frame.
-    double x = -stickY;
-    double y = -stickX;
-    return new Rotation2d(Math.atan2(y, x));
+  public static void toggleTurretMode() {
+    if (lockedIn) {
+      lockedIn = false;
+    } else {
+      lockedIn = true;
+    }
   }
 
-  public void runManualFieldHeading(Rotation2d desiredFieldHeading, Rotation2d robotHeading) {
-    Rotation2d turretRobotHeading = desiredFieldHeading.minus(robotHeading);
-    runSetpoints(turretRobotHeading, getHoodSetpointDeg(), getFlywheelSetpointRps());
+  public static boolean getTargetingMode() {
+    return lockedIn;
   }
 
-  public void holdCurrentPositionWithStoppedFlywheel() {
-    runSetpoints(Rotation2d.fromDegrees(getAzimuthPositionDeg()), getHoodPositionDeg(), 0.0);
-  }
-
-  public void stopFlywheel() {
-    flywheels.stop();
-  }
-
-  // @AutoLogOutput(key = "Turret/Mechanism")
-  // public Mechanism2d getMechanism() {
-  //   return mechanism;
-  // }
-
-  @AutoLogOutput(key = "Turret/Azimuth/PositionDeg")
-  public double getAzimuthPositionDeg() {
-    return azimuth.getMotorAngleDeg();
-  }
-
-  @AutoLogOutput(key = "Turret/Azimuth/VelocityDegPerSec")
-  public double getAzimuthVelocityDegPerSec() {
-    return azimuth.getMotorVelocityDegPerSec();
-  }
-
-  @AutoLogOutput(key = "Turret/Azimuth/SetpointDeg")
-  public double getAzimuthSetpointDeg() {
+  @AutoLogOutput
+  public double getCommandedAzimuthDeg() {
     return azimuth.getSetpointDeg();
   }
 
-  @AutoLogOutput(key = "Turret/Hood/PositionDeg")
-  public double getHoodPositionDeg() {
-    return hood.getPositionDeg();
-  }
-
-  @AutoLogOutput(key = "Turret/Hood/SetpointDeg")
-  public double getHoodSetpointDeg() {
+  @AutoLogOutput
+  public double getCommandedHoodAngleDeg() {
     return hood.getSetpointDeg();
   }
 
-  @AutoLogOutput(key = "Turret/Flywheel/VelocityRps")
-  public double getFlywheelVelocityRps() {
-    return flywheels.getVelocityRps();
+  @AutoLogOutput
+  public double getCommandedFlywheelRps() {
+    return flywheels.getTargetRps();
   }
 
-  @AutoLogOutput(key = "Turret/Flywheel/SetpointRps")
-  public double getFlywheelSetpointRps() {
-    return flywheels.getSetpointRps();
+  @AutoLogOutput
+  public double getMeasuredAzimuthDeg() {
+    return azimuth.getMeasuredAngleDeg();
   }
 
-  @AutoLogOutput(key = "Turret/FlywheelFollower/VelocityRps")
-  public double getFlywheelFollowerVelocityRps() {
+  @AutoLogOutput
+  public double getMeasuredFlywheelRps() {
+    return flywheels.getMeasuredVelocityRps();
+  }
+
+  @AutoLogOutput
+  public double getMeasuredFlywheelFollowerRps() {
     return flywheels.getFollowerVelocityRps();
+  }
+
+  @AutoLogOutput
+  public boolean isTargetingLocked() {
+    return getTargetingMode();
+  }
+
+  public void setStartupInterlock(BooleanSupplier bothTurretsReady) {
+    this.bothTurretsReady = bothTurretsReady;
+  }
+
+  public void initializeFromStartupWindow() {
+    if (isDisabledBySwitch()) {
+      stop();
+      return;
+    }
+    azimuth.initializeFromStartupWindow();
+  }
+
+  /** Each dashboard switch blocks every actuator command for this turret in every mode. */
+  @AutoLogOutput
+  public boolean isDisabledBySwitch() {
+    return SmartDashboard.getBoolean(disableKey, false);
+  }
+
+  @AutoLogOutput
+  public boolean isStartupReady() {
+    return azimuth.isStartupReady();
+  }
+
+  public void stop() {
+    azimuth.stop();
+    hood.stop();
+    flywheels.stop();
+  }
+
+  @Override
+  public void periodic() {
+    azimuth.updateStartup(!isDisabledBySwitch());
+    if (isDisabledBySwitch() || !bothTurretsReady.getAsBoolean()) {
+      stop();
+    }
+    SmartDashboard.putBoolean(getName() + "/StartupReady", isStartupReady());
+    SmartDashboard.putString(getName() + "/StartupStatus", azimuth.getStartupStatus());
+    SmartDashboard.putNumber(getName() + "/StartupAngleDeg", azimuth.getStartupAngleDeg());
+  }
+
+  static double selectSafeSetpointDegrees(
+      double targetAzimuthDegrees,
+      double referenceAngleDeg,
+      double minAzimuthControlAngleDeg,
+      double maxAzimuthControlAngleDeg) {
+    double referenceSetpointDegrees =
+        MathUtil.clamp(referenceAngleDeg, minAzimuthControlAngleDeg, maxAzimuthControlAngleDeg);
+    double bestCandidateDegrees = Double.NaN;
+    double bestErrorDegrees = Double.POSITIVE_INFINITY;
+
+    int minWrapIndex =
+        (int) Math.ceil((minAzimuthControlAngleDeg - targetAzimuthDegrees) / ANGLE_WRAP_DEGREES);
+    int maxWrapIndex =
+        (int) Math.floor((maxAzimuthControlAngleDeg - targetAzimuthDegrees) / ANGLE_WRAP_DEGREES);
+
+    for (int wrapIndex = minWrapIndex; wrapIndex <= maxWrapIndex; wrapIndex++) {
+      double candidateDegrees = targetAzimuthDegrees + ANGLE_WRAP_DEGREES * wrapIndex;
+      double errorDegrees = Math.abs(candidateDegrees - referenceSetpointDegrees);
+      if (errorDegrees < bestErrorDegrees) {
+        bestCandidateDegrees = candidateDegrees;
+        bestErrorDegrees = errorDegrees;
+      }
+    }
+
+    if (Double.isNaN(bestCandidateDegrees)) {
+      return MathUtil.clamp(
+          targetAzimuthDegrees, minAzimuthControlAngleDeg, maxAzimuthControlAngleDeg);
+    }
+    return bestCandidateDegrees;
   }
 }

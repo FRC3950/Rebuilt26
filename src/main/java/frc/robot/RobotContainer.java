@@ -1,14 +1,26 @@
 package frc.robot;
 
-import static frc.robot.Constants.FieldConstants.*;
 import static frc.robot.Constants.SubsystemConstants.CANivore;
-import static frc.robot.Constants.SubsystemConstants.Turret.*;
+import static frc.robot.Constants.SubsystemConstants.Turret.HOOD_SERVO_CHANNEL_1;
+import static frc.robot.Constants.SubsystemConstants.Turret.HOOD_SERVO_CHANNEL_2;
+import static frc.robot.Constants.SubsystemConstants.Turret.azimuthID;
+import static frc.robot.Constants.SubsystemConstants.Turret.azimuthID2;
+import static frc.robot.Constants.SubsystemConstants.Turret.flywheelConfig;
+import static frc.robot.Constants.SubsystemConstants.Turret.flywheelFollowerID;
+import static frc.robot.Constants.SubsystemConstants.Turret.flywheelFollowerID2;
+import static frc.robot.Constants.SubsystemConstants.Turret.flywheelID;
+import static frc.robot.Constants.SubsystemConstants.Turret.flywheelID2;
+import static frc.robot.Constants.SubsystemConstants.Turret.leftAzimuthConfig;
+import static frc.robot.Constants.SubsystemConstants.Turret.leftMaxAzimuthControlAngle;
+import static frc.robot.Constants.SubsystemConstants.Turret.leftMinAzimuthControlAngle;
+import static frc.robot.Constants.SubsystemConstants.Turret.rightAzimuthConfig;
+import static frc.robot.Constants.SubsystemConstants.Turret.rightMaxAzimuthControlAngle;
+import static frc.robot.Constants.SubsystemConstants.Turret.rightMinAzimuthControlAngle;
+import static frc.robot.Constants.SubsystemConstants.Turret.robotToTurret1;
+import static frc.robot.Constants.SubsystemConstants.Turret.robotToTurret2;
 
 import com.pathplanner.lib.auto.AutoBuilder;
 import com.pathplanner.lib.auto.NamedCommands;
-import edu.wpi.first.math.geometry.Pose2d;
-import edu.wpi.first.math.geometry.Rotation2d;
-import edu.wpi.first.math.geometry.Translation2d;
 import edu.wpi.first.wpilibj.DriverStation;
 import edu.wpi.first.wpilibj.event.EventLoop;
 import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
@@ -16,13 +28,12 @@ import edu.wpi.first.wpilibj2.command.Command;
 import edu.wpi.first.wpilibj2.command.CommandScheduler;
 import edu.wpi.first.wpilibj2.command.Commands;
 import edu.wpi.first.wpilibj2.command.button.CommandXboxController;
-import edu.wpi.first.wpilibj2.command.button.Trigger;
-import edu.wpi.first.wpilibj2.command.sysid.SysIdRoutine;
 import frc.robot.commands.DriveCommands;
 import frc.robot.commands.IntakeCommand;
-import frc.robot.commands.TeleopDrive;
-import frc.robot.controls.TuneModeBindings;
+import frc.robot.controls.DefaultModeBindings;
 import frc.robot.generated.TunerConstants;
+import frc.robot.sim.FuelSimCommand;
+import frc.robot.sim.FuelSimulationController;
 import frc.robot.subsystems.drive.Drive;
 import frc.robot.subsystems.drive.GyroIO;
 import frc.robot.subsystems.drive.GyroIOPigeon2;
@@ -31,59 +42,57 @@ import frc.robot.subsystems.drive.ModuleIOSim;
 import frc.robot.subsystems.drive.ModuleIOTalonFX;
 import frc.robot.subsystems.indexer.Indexer;
 import frc.robot.subsystems.intake.Intake;
-import frc.robot.subsystems.turret.FerryMode;
+import frc.robot.subsystems.turret.Tune;
 import frc.robot.subsystems.turret.Turret;
 import frc.robot.subsystems.turret.TurretTargeting;
-import frc.robot.subsystems.turret.TurretTargeting.TargetingMode;
-import frc.robot.subsystems.turret.turret_base.Azimuth.LimitSwitchChannel;
+import frc.robot.subsystems.turret.TurretVisualization;
 import frc.robot.subsystems.vision.Vision;
 import frc.robot.subsystems.vision.VisionConstants;
 import frc.robot.subsystems.vision.VisionIO;
 import frc.robot.subsystems.vision.VisionIOLimelight;
 import frc.robot.subsystems.vision.VisionIOPhotonVisionSim;
-import frc.robot.util.HubShiftUtil;
-import frc.robot.util.SmartShotRelease;
-import frc.robot.util.Zones;
-import java.util.function.BooleanSupplier;
-import java.util.function.Supplier;
+import frc.robot.util.Field2dPublisher;
+import frc.robot.util.MatchTiming;
 import org.littletonrobotics.junction.Logger;
 import org.littletonrobotics.junction.networktables.LoggedDashboardChooser;
 
 public class RobotContainer {
-  public enum CodeMode {
-    COMPETITION,
-    TUNE
+  public enum BindingMode {
+    DEFAULT
   }
-
-  private static final double TURRET_STICK_DEADBAND = 0.20;
 
   private final Drive drive;
   private final Turret turret1;
   private final Turret turret2;
-  private final Turret leftSideTurret;
-  private final Turret rightSideTurret;
+  private final TurretVisualization turretVisualization;
   private final Vision vision;
+  private final Field2dPublisher fieldPublisher;
+  private final MatchTiming matchTiming;
   private final Intake intake;
   private final Indexer indexer;
-
+  private final Command simulationCommand;
   private final CommandXboxController driver = new CommandXboxController(0);
   private final CommandXboxController operator = new CommandXboxController(1);
 
-  private final EventLoop competitionButtonLoop = new EventLoop();
-  private final EventLoop tuneButtonLoop = new EventLoop();
+  private final EventLoop defaultButtonLoop = new EventLoop();
+
+  private final Tune tune;
 
   private final LoggedDashboardChooser<Command> autoChooser;
-  private final LoggedDashboardChooser<HubShiftUtil.AutoWinnerMode> autoWinnerChooser;
-  private final LoggedDashboardChooser<CodeMode> codeModeChooser;
+  private final LoggedDashboardChooser<BindingMode> bindingModeChooser;
 
-  private CodeMode appliedCodeMode;
+  private BindingMode appliedBindingMode = BindingMode.DEFAULT;
 
   public RobotContainer() {
+    intake = new Intake();
+    indexer = new Indexer();
     switch (Constants.currentMode) {
       case REAL:
         drive =
             new Drive(
                 new GyroIOPigeon2(),
+                intake::isIntaking,
+                indexer::isFeedingForward,
                 new ModuleIOTalonFX(TunerConstants.FrontLeft),
                 new ModuleIOTalonFX(TunerConstants.FrontRight),
                 new ModuleIOTalonFX(TunerConstants.BackLeft),
@@ -100,6 +109,8 @@ public class RobotContainer {
         drive =
             new Drive(
                 new GyroIO() {},
+                intake::isIntaking,
+                indexer::isFeedingForward,
                 new ModuleIOSim(TunerConstants.FrontLeft),
                 new ModuleIOSim(TunerConstants.FrontRight),
                 new ModuleIOSim(TunerConstants.BackLeft),
@@ -118,6 +129,8 @@ public class RobotContainer {
         drive =
             new Drive(
                 new GyroIO() {},
+                intake::isIntaking,
+                indexer::isFeedingForward,
                 new ModuleIO() {},
                 new ModuleIO() {},
                 new ModuleIO() {},
@@ -129,56 +142,84 @@ public class RobotContainer {
 
     turret1 =
         new Turret(
+            "TurretLeft",
             azimuthID,
-            azimuthConfig,
-            LimitSwitchChannel.S1,
-            HOOD_SERVO_CHANNEL_1,
+            leftAzimuthConfig,
+            leftMinAzimuthControlAngle,
+            leftMaxAzimuthControlAngle,
+            Constants.SubsystemConstants.Turret.leftAzimuthEncoder,
+            Constants.SubsystemConstants.Turret.leftEncoderOffset,
+            Constants.SubsystemConstants.Turret.leftAzimuthStartupCenterDeg,
+            HOOD_SERVO_CHANNEL_2,
             flywheelID,
             flywheelConfig,
             flywheelFollowerID,
             CANivore);
     turret2 =
         new Turret(
+            "TurretRight",
             azimuthID2,
-            azimuthConfig,
-            LimitSwitchChannel.S2,
-            HOOD_SERVO_CHANNEL_2,
+            rightAzimuthConfig,
+            rightMinAzimuthControlAngle,
+            rightMaxAzimuthControlAngle,
+            Constants.SubsystemConstants.Turret.rightAzimuthEncoder,
+            Constants.SubsystemConstants.Turret.rightEncoderOffset,
+            Constants.SubsystemConstants.Turret.rightAzimuthStartupCenterDeg,
+            HOOD_SERVO_CHANNEL_1,
             flywheelID2,
             flywheelConfig,
             flywheelFollowerID2,
             CANivore);
+    turret1.setStartupInterlock(this::areActiveTurretsReady);
+    turret2.setStartupInterlock(this::areActiveTurretsReady);
+    SmartDashboard.putData(
+        "Turrets/Larp",
+        Commands.runOnce(
+                () -> {
+                  if (DriverStation.isDisabled()) {
+                    turret1.initializeFromStartupWindow();
+                    turret2.initializeFromStartupWindow();
+                  }
+                },
+                turret1,
+                turret2)
+            .ignoringDisable(true));
+    turretVisualization = new TurretVisualization(turret1, turret2);
+    fieldPublisher = new Field2dPublisher("Field", drive::getPose);
+    matchTiming = new MatchTiming();
 
-    Turret computedLeftSideTurret = turret1;
-    Turret computedRightSideTurret = turret2;
-    if (robotToTurret2.getY() > robotToTurret1.getY()) {
-      computedLeftSideTurret = turret2;
-      computedRightSideTurret = turret1;
+    if (Constants.currentMode == Constants.Mode.SIM) {
+      FuelSimulationController fuelSimulationController =
+          new FuelSimulationController(
+              drive::getPose,
+              drive::getFieldRelativeSpeeds,
+              intake::getCommandedRollerSpeed,
+              intake::isPivotCommandedDown,
+              indexer::isFeedingForward,
+              new FuelSimulationController.TurretSimSource(
+                  robotToTurret1,
+                  turret1::getCommandedAzimuthDeg,
+                  turret1::getCommandedHoodAngleDeg,
+                  turret1::getCommandedFlywheelRps),
+              new FuelSimulationController.TurretSimSource(
+                  robotToTurret2,
+                  turret2::getCommandedAzimuthDeg,
+                  turret2::getCommandedHoodAngleDeg,
+                  turret2::getCommandedFlywheelRps));
+      simulationCommand = new FuelSimCommand(fuelSimulationController);
+      SmartDashboard.putData(
+          "Fuel Sim/Reset Field Fuel",
+          Commands.runOnce(fuelSimulationController::resetFieldFuelToStartingConfiguration)
+              .ignoringDisable(true));
+    } else {
+      simulationCommand = null;
     }
-    leftSideTurret = computedLeftSideTurret;
-    rightSideTurret = computedRightSideTurret;
 
-    intake = new Intake();
-    indexer = new Indexer();
-
+    NamedCommands.registerCommand("Extend Intake", intake.extendCommand());
+    NamedCommands.registerCommand("Start Intake", intake.onIntake());
+    NamedCommands.registerCommand("Stop Intake", intake.offIntake());
     NamedCommands.registerCommand(
-        "EnableHoodSafetyMode",
-        Commands.runOnce(
-            () -> {
-              turret1.setHoodSafetyForcedDown(true);
-              turret2.setHoodSafetyForcedDown(true);
-            }));
-    NamedCommands.registerCommand(
-        "DisableHoodSafetyMode",
-        Commands.runOnce(
-            () -> {
-              turret1.setHoodSafetyForcedDown(false);
-              turret2.setHoodSafetyForcedDown(false);
-            }));
-    NamedCommands.registerCommand("Extend Intake", Commands.runOnce(intake::extend, intake));
-    NamedCommands.registerCommand("Retract Intake", Commands.runOnce(intake::retract, intake));
-    NamedCommands.registerCommand("Start Intake", Commands.runOnce(intake::startIntake, intake));
-    NamedCommands.registerCommand("Stop Intake", Commands.runOnce(intake::stopIntake, intake));
-
+        "Intake While Held", Commands.startEnd(intake::startIntake, intake::stopIntake, intake));
     NamedCommands.registerCommand("Start Hotdog", Commands.runOnce(indexer::startHotdog, indexer));
     NamedCommands.registerCommand("Stop Hotdog", Commands.runOnce(indexer::stopHotdog, indexer));
 
@@ -188,130 +229,88 @@ public class RobotContainer {
             () -> {
               indexer.startIndexer();
               indexer.startHotdog();
+              intake.startIntake();
             },
-            indexer));
+            indexer,
+            intake));
     NamedCommands.registerCommand(
         "End Shoot",
         Commands.runOnce(
             () -> {
               indexer.stopIndexer();
               indexer.stopHotdog();
+              intake.stopIntake();
             },
-            indexer));
+            indexer,
+            intake));
 
     SmartDashboard.putData("Turret Subsystem", turret1);
-
     autoChooser = new LoggedDashboardChooser<>("Auto Choices: ", AutoBuilder.buildAutoChooser());
-    autoChooser.addOption(
-        "Drive Wheel Radius Characterization", DriveCommands.wheelRadiusCharacterization(drive));
-    autoChooser.addOption(
-        "Drive Simple FF Characterization", DriveCommands.feedforwardCharacterization(drive));
-    autoChooser.addOption(
-        "Drive SysId (Quasistatic Forward)",
-        drive.sysIdTranslationQuasistatic(SysIdRoutine.Direction.kForward));
-    autoChooser.addOption(
-        "Drive SysId (Quasistatic Reverse)",
-        drive.sysIdTranslationQuasistatic(SysIdRoutine.Direction.kReverse));
-    autoChooser.addOption(
-        "Drive SysId (Dynamic Forward)",
-        drive.sysIdTranslationDynamic(SysIdRoutine.Direction.kForward));
-    autoChooser.addOption(
-        "Drive SysId (Dynamic Reverse)",
-        drive.sysIdTranslationDynamic(SysIdRoutine.Direction.kReverse));
 
-    autoWinnerChooser = new LoggedDashboardChooser<>("Auto Winner Override");
-    autoWinnerChooser.addDefaultOption("Auto", HubShiftUtil.AutoWinnerMode.AUTO);
-    autoWinnerChooser.addOption("Red", HubShiftUtil.AutoWinnerMode.RED);
-    autoWinnerChooser.addOption("Blue", HubShiftUtil.AutoWinnerMode.BLUE);
-    HubShiftUtil.setAutoWinnerModeSupplier(autoWinnerChooser::get);
+    bindingModeChooser = new LoggedDashboardChooser<>("Code Mode");
+    bindingModeChooser.addDefaultOption("Default", BindingMode.DEFAULT);
 
-    codeModeChooser = new LoggedDashboardChooser<>("Code Mode");
-    codeModeChooser.addDefaultOption("Competition", CodeMode.COMPETITION);
-    codeModeChooser.addOption("TUNE", CodeMode.TUNE);
-
-    configureButtonBindings();
-    configureTuneModeBindings();
-    SmartDashboard.setDefaultBoolean("Snake Mode", true);
-
-    applyCodeMode(getSelectedCodeMode());
-  }
-
-  public void periodic() {
-    CodeMode selectedCodeMode = getSelectedCodeMode();
-    SmartDashboard.putString("Code Mode/Selected", selectedCodeMode.name());
-    Logger.recordOutput("Controls/CodeModeSelected", selectedCodeMode.name());
-
-    if (!shouldApplyCodeMode(selectedCodeMode, appliedCodeMode, DriverStation.isDisabled())) {
-      return;
-    }
-
-    applyCodeMode(selectedCodeMode);
-  }
-
-  static boolean shouldApplyCodeMode(
-      CodeMode selectedCodeMode, CodeMode currentCodeMode, boolean isDisabled) {
-    return isDisabled && selectedCodeMode != currentCodeMode;
+    DefaultModeBindings.configure(
+        defaultButtonLoop, driver, drive, intake, indexer, turret1, turret2);
+    configureEmergencyBindings();
+    tune = new Tune(drive::getPose, turret1, turret2);
+    defaultButtonLoop.bind(this::checkMode);
+    configureDefaults();
+    applyBindingMode(BindingMode.DEFAULT);
   }
 
   public Command getAutonomousCommand() {
     return autoChooser.get();
   }
 
-  private void configureButtonBindings() {
-    BooleanSupplier trenchDangerSupplier = this::isTrenchDanger;
+  private boolean areActiveTurretsReady() {
+    // A disabled, broken turret must not prevent the remaining turret from operating.
+    return (turret1.isDisabledBySwitch() || turret1.isStartupReady())
+        && (turret2.isDisabledBySwitch() || turret2.isStartupReady());
+  }
 
-    Trigger trenchDangerTrigger =
-        new Trigger(competitionButtonLoop, trenchDangerSupplier).debounce(TRENCH_DEBOUNCE_SEC);
-    Trigger trenchSafetyEnabledTrigger =
-        new Trigger(competitionButtonLoop, () -> !DriverStation.isAutonomousEnabled());
-    Trigger activeTrenchSafetyTrigger = trenchSafetyEnabledTrigger.and(trenchDangerTrigger);
+  public Command getSimulationCommand() {
+    return simulationCommand;
+  }
 
-    activeTrenchSafetyTrigger.onTrue(
-        Commands.runOnce(
-            () -> {
-              turret1.setHoodSafetyForcedDown(true);
-              turret2.setHoodSafetyForcedDown(true);
-            }));
-    activeTrenchSafetyTrigger.onFalse(
-        Commands.runOnce(
-            () -> {
-              turret1.setHoodSafetyForcedDown(false);
-              turret2.setHoodSafetyForcedDown(false);
-            }));
-    new Trigger(competitionButtonLoop, DriverStation::isAutonomousEnabled)
-        .onTrue(
-            Commands.runOnce(
-                () -> {
-                  turret1.setHoodSafetyForcedDown(false);
-                  turret2.setHoodSafetyForcedDown(false);
-                }));
+  public void stopAutonomousActions() {
+    intake.stopIntake();
+    indexer.stopIndexer();
+    indexer.stopHotdog();
+  }
 
-    new Trigger(competitionButtonLoop, () -> driver.getHID().getPOV() == 270)
-        .and(() -> drive.getPose().getX() > neutralZoneMinX)
-        .whileTrue(
-            new FerryMode(turret1, drive, robotToTurret1, leftFerryTarget)
-                .alongWith(new FerryMode(turret2, drive, robotToTurret2, leftFerryTarget)));
+  public void checkMode() {
+    BindingMode selectedBindingMode = getSelectedBindingMode();
+    SmartDashboard.putString("Code Mode/Selected", selectedBindingMode.name());
+    Logger.recordOutput("Controls/BindingModeSelected", selectedBindingMode.name());
 
-    new Trigger(competitionButtonLoop, () -> driver.getHID().getPOV() == 90)
-        .and(() -> drive.getPose().getY() > neutralZoneMinX)
-        .whileTrue(
-            new FerryMode(turret1, drive, robotToTurret1, rightFerryTarget)
-                .alongWith(new FerryMode(turret2, drive, robotToTurret2, rightFerryTarget)));
+    if (!shouldApplyBindingMode(
+        selectedBindingMode, appliedBindingMode, DriverStation.isDisabled())) {
+      return;
+    }
 
-    driver
-        .leftTrigger(0.5, competitionButtonLoop)
+    applyBindingMode(selectedBindingMode);
+  }
+
+  static boolean shouldApplyBindingMode(
+      BindingMode selectedBindingMode, BindingMode currentBindingMode, boolean isDisabled) {
+    return isDisabled && selectedBindingMode != currentBindingMode;
+  }
+
+  private void configureEmergencyBindings() {
+    operator
+        .leftTrigger(0.5, defaultButtonLoop)
         .whileTrue(
             new IntakeCommand(
-                intake, indexer, driver.rightTrigger(0.5, competitionButtonLoop)::getAsBoolean));
+                intake,
+                () -> {
+                  var speeds = drive.getRobotRelativeSpeeds();
+                  return Math.hypot(speeds.vxMetersPerSecond, speeds.vyMetersPerSecond);
+                }));
+    operator.rightBumper(defaultButtonLoop).onTrue(intake.retractCommand());
 
-    driver.rightBumper(competitionButtonLoop).onTrue(intake.retractCommand());
-
-    driver
-        .rightTrigger(0.5, competitionButtonLoop)
-        .and(
-            () ->
-                SmartShotRelease.canShoot(
-                    drive.getPose().getTranslation().getDistance(hubTranslation)))
+    operator
+        .rightTrigger(0.5, defaultButtonLoop)
         .whileTrue(
             Commands.startEnd(
                 () -> {
@@ -325,31 +324,8 @@ public class RobotContainer {
                 indexer));
 
     operator
-        .rightTrigger(0.5, competitionButtonLoop)
-        .whileTrue(Commands.startEnd(indexer::startIndexer, indexer::stopIndexer, indexer));
-    operator
-        .x(competitionButtonLoop)
-        .whileTrue(Commands.startEnd(indexer::startHotdog, indexer::stopHotdog, indexer));
-    operator
-        .y(competitionButtonLoop)
-        .onTrue(
-            Commands.runOnce(
-                () -> drive.setPose(new Pose2d(drive.getPose().getTranslation(), Rotation2d.kZero)),
-                drive));
-    operator
-        .a(competitionButtonLoop)
-        .whileTrue(Commands.startEnd(intake::startIntake, intake::stopIntake, intake));
-    operator
-        .b(competitionButtonLoop)
-        .and(operator.start(competitionButtonLoop).negate())
-        .whileTrue(
-            Commands.startEnd(
-                () -> intake.setIntakeSpeed(-Constants.SubsystemConstants.Intake.intakeSpeed),
-                intake::stopIntake,
-                intake));
-    operator
-        .start(competitionButtonLoop)
-        .and(operator.b(competitionButtonLoop))
+        .b(defaultButtonLoop)
+        .and(operator.start(defaultButtonLoop).negate())
         .whileTrue(
             Commands.startEnd(
                 () -> {
@@ -361,113 +337,43 @@ public class RobotContainer {
                   indexer.stopHotdog();
                 },
                 indexer));
-    operator.leftBumper(competitionButtonLoop).onTrue(intake.retractCommand());
-    operator.rightBumper(competitionButtonLoop).onTrue(Commands.runOnce(intake::extend, intake));
     operator
-        .start(competitionButtonLoop)
-        .and(
-            () ->
-                Turret.isManualStickActive(
-                    operator.getLeftX(), operator.getLeftY(), TURRET_STICK_DEADBAND))
-        .whileTrue(
-            Commands.run(
-                () ->
-                    leftSideTurret.runManualFieldHeading(
-                        Turret.getFieldHeadingFromStick(operator.getLeftX(), operator.getLeftY()),
-                        drive.getPose().getRotation()),
-                leftSideTurret));
-    operator
-        .start(competitionButtonLoop)
-        .and(
-            () ->
-                Turret.isManualStickActive(
-                    operator.getRightX(), operator.getRightY(), TURRET_STICK_DEADBAND))
-        .whileTrue(
-            Commands.run(
-                () ->
-                    rightSideTurret.runManualFieldHeading(
-                        Turret.getFieldHeadingFromStick(operator.getRightX(), operator.getRightY()),
-                        drive.getPose().getRotation()),
-                rightSideTurret));
+        .start(defaultButtonLoop)
+        .and(operator.b(defaultButtonLoop))
+        .whileTrue(Commands.startEnd(intake::reverseIntake, intake::stopIntake, intake));
+
+    operator.a(defaultButtonLoop).onTrue(Commands.runOnce(Turret::toggleTurretMode)).debounce(0.25);
   }
 
-  private void configureTuneModeBindings() {
-    TuneModeBindings.configure(
-        tuneButtonLoop, driver, drive, intake, indexer, leftSideTurret, rightSideTurret);
+  private void applyBindingMode(BindingMode bindingMode) {
+    CommandScheduler.getInstance()
+        .setActiveButtonLoop(
+            switch (bindingMode) {
+              case DEFAULT -> defaultButtonLoop;
+            });
+
+    appliedBindingMode = bindingMode;
+    SmartDashboard.putString("Code Mode/Applied", appliedBindingMode.name());
+    Logger.recordOutput("Controls/BindingModeApplied", appliedBindingMode.name());
   }
 
-  private void applyCodeMode(CodeMode codeMode) {
-    CommandScheduler scheduler = CommandScheduler.getInstance();
-    scheduler.cancelAll();
-    scheduler.removeDefaultCommand(drive);
-    scheduler.removeDefaultCommand(turret1);
-    scheduler.removeDefaultCommand(turret2);
-
-    switch (codeMode) {
-      case COMPETITION:
-        scheduler.setActiveButtonLoop(competitionButtonLoop);
-        applyCompetitionDefaults();
-        break;
-      case TUNE:
-        scheduler.setActiveButtonLoop(tuneButtonLoop);
-        applyTuneDefaults();
-        break;
-    }
-
-    appliedCodeMode = codeMode;
-    SmartDashboard.putString("Code Mode/Applied", appliedCodeMode.name());
-    Logger.recordOutput("Controls/CodeModeApplied", appliedCodeMode.name());
+  private BindingMode getSelectedBindingMode() {
+    BindingMode selectedBindingMode = bindingModeChooser.get();
+    return selectedBindingMode != null ? selectedBindingMode : BindingMode.DEFAULT;
   }
 
-  private void applyCompetitionDefaults() {
-    BooleanSupplier trenchDangerSupplier = this::isTrenchDanger;
-    Supplier<TargetingMode> autoTargetingModeSupplier =
-        () -> {
-          if (DriverStation.isAutonomousEnabled()) {
-            return TargetingMode.HUB_AUTO;
-          }
-          return TurretTargeting.selectTargetingMode(
-              true,
-              trenchDangerSupplier.getAsBoolean(),
-              Zones.NEUTRAL_ZONE.contains(drive.getPose().getTranslation()));
-        };
+  private void configureDefaults() {
 
-    turret1.setDefaultCommand(
-        new TurretTargeting(turret1, drive, robotToTurret1, autoTargetingModeSupplier));
-    turret2.setDefaultCommand(
-        new TurretTargeting(turret2, drive, robotToTurret2, autoTargetingModeSupplier));
+    // turret1.setDefaultCommand(
+    //     new TurretTargeting(turret1, drive, robotToTurret1, Turret.getTargetingMode()));
+    // turret2.setDefaultCommand(
+    //     new TurretTargeting(turret2, drive, robotToTurret2, Turret.getTargetingMode()));
+    // Re-enable hub tracking by commenting out the two lock lines above and uncommenting the two
+    // lines below.
+    turret1.setDefaultCommand(new TurretTargeting(turret1, drive, robotToTurret1));
+    turret2.setDefaultCommand(new TurretTargeting(turret2, drive, robotToTurret2));
     drive.setDefaultCommand(
-        new TeleopDrive(
-            drive,
-            driver,
-            trenchDangerSupplier,
-            () -> SmartDashboard.getBoolean("Snake Mode", true),
-            intake::isIntaking));
-  }
-
-  private void applyTuneDefaults() {
-    drive.setDefaultCommand(TuneModeBindings.createDriveDefaultCommand(drive, driver));
-    turret1.setDefaultCommand(
-        Commands.run(turret1::holdCurrentPositionWithStoppedFlywheel, turret1));
-    turret2.setDefaultCommand(
-        Commands.run(turret2::holdCurrentPositionWithStoppedFlywheel, turret2));
-  }
-
-  private CodeMode getSelectedCodeMode() {
-    CodeMode selectedCodeMode = codeModeChooser.get();
-    return selectedCodeMode != null ? selectedCodeMode : CodeMode.COMPETITION;
-  }
-
-  private boolean isTrenchDanger() {
-    return Zones.TRENCH_ZONES.willContain(
-        getTurretMidpointField(), drive.getFieldRelativeSpeeds(), TRENCH_ALIGN_TIME_SEC);
-  }
-
-  private Translation2d getTurretMidpointField() {
-    Translation2d turretMidpointRobot = robotToTurret1.plus(robotToTurret2).times(0.5);
-    return drive
-        .getPose()
-        .getTranslation()
-        .plus(turretMidpointRobot.rotateBy(drive.getPose().getRotation()));
+        DriveCommands.joystickDrive(
+            drive, () -> -driver.getLeftY(), () -> -driver.getLeftX(), () -> -driver.getRightX()));
   }
 }

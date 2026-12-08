@@ -3,6 +3,7 @@ package frc.robot.util;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.wpi.first.wpilibj.Filesystem;
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -10,13 +11,15 @@ import java.util.List;
 public record Distancer(double hoodAngleDeg, double flywheelRps, double tofSec) {
 
   public Distancer interpolate(Distancer endValue, double t) {
-    t = clamp01(t);
-
     double hood = lerp(this.hoodAngleDeg, endValue.hoodAngleDeg, t);
     double rps = lerp(this.flywheelRps, endValue.flywheelRps, t);
     double tof = lerp(this.tofSec, endValue.tofSec, t);
 
     return new Distancer(hood, rps, tof);
+  }
+
+  public static Distancer fromRow(Row row) {
+    return new Distancer(row.hoodDeg, row.rps, row.tof);
   }
 
   public static class DistancerFile {
@@ -56,11 +59,19 @@ public record Distancer(double hoodAngleDeg, double flywheelRps, double tofSec) 
     }
   }
 
-  private static double lerp(double a, double b, double t) {
-    return a + (b - a) * t;
+  public static void saveRows(File file, List<Row> rows) throws IOException {
+    DistancerFile data = new DistancerFile();
+    data.units = new Units();
+    data.units.distance = "m";
+    data.units.hood = "deg";
+    data.units.flywheel = "rps";
+    data.units.tof = "s";
+    data.points = rows;
+
+    new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(file, data);
   }
 
-  private static double clamp01(double x) {
-    return Math.max(0.0, Math.min(1.0, x));
+  private static double lerp(double a, double b, double t) {
+    return a + (b - a) * t;
   }
 }

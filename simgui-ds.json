@@ -4,6 +4,12 @@
       "visible": true
     }
   },
+  "System Joysticks": {
+    "window": {
+      "enabled": true,
+      "visible": true
+    }
+  },
   "keyboardJoysticks": [
     {
       "axisConfig": [

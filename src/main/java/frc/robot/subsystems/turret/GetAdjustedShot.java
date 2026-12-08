@@ -1,7 +1,6 @@
 package frc.robot.subsystems.turret;
 
 import static frc.robot.Constants.FieldConstants.*;
-import static frc.robot.Constants.SubsystemConstants.Turret.*;
 
 import edu.wpi.first.math.filter.LinearFilter;
 import edu.wpi.first.math.geometry.Pose2d;
@@ -11,18 +10,24 @@ import edu.wpi.first.math.geometry.Translation2d;
 import edu.wpi.first.math.interpolation.InterpolatingTreeMap;
 import edu.wpi.first.math.interpolation.InverseInterpolator;
 import edu.wpi.first.math.kinematics.ChassisSpeeds;
+import edu.wpi.first.wpilibj.Filesystem;
 import frc.robot.Constants;
 import frc.robot.util.Distancer;
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 
 public class GetAdjustedShot {
-  private static GetAdjustedShot instance;
+  private static final int LOOKAHEAD_ITERATIONS = 10;
+  private static final double SHOT_EXTRA_LATENCY_SECS = 0.05;
 
-  private GetAdjustedShot() {}
+  private final LinearFilter turretAngleFilter =
+      LinearFilter.movingAverage((int) Math.max(1, Math.round(0.1 / Constants.loopPeriodSecs)));
+  private Rotation2d lastTurretAngle = null;
 
-  public static GetAdjustedShot getInstance() {
-    if (instance == null) instance = new GetAdjustedShot();
-    return instance;
-  }
+  public GetAdjustedShot() {}
 
   public record ShootingParameters(
       boolean isValid,
@@ -39,44 +44,84 @@ public class GetAdjustedShot {
     }
   }
 
-  // Filters (match MA style: moving average of velocity estimates)
-  private final LinearFilter turretAngleFilter =
-      LinearFilter.movingAverage((int) (0.1 / Constants.loopPeriodSecs));
-
-  private Rotation2d lastTurretAngle = null;
+  private static final String SHOT_TABLE_FILE = "shot_table.json";
+  // A tuned row replaces any existing row this close to it.
+  private static final double SAME_ROW_TOLERANCE_METERS = 0.1;
 
   private static double minDistance;
   private static double maxDistance;
-  private static double minTimeOfFlightSec;
-  private static double maxTimeOfFlightSec;
+  private static final List<Distancer.Row> shotRows = new ArrayList<>();
 
-  private static final InterpolatingTreeMap<Double, Distancer> shotMap =
-      new InterpolatingTreeMap<>(InverseInterpolator.forDouble(), Distancer::interpolate);
+  private static InterpolatingTreeMap<Double, Distancer> shotMap;
 
   static {
-    var rows = Distancer.loadRowsFromDeploy("shot_table.json");
-    if (rows.isEmpty()) {
+    shotRows.addAll(Distancer.loadRowsFromDeploy(SHOT_TABLE_FILE));
+    rebuildShotMap();
+  }
+
+  private static void rebuildShotMap() {
+    shotRows.sort(Comparator.comparingDouble(r -> r.d));
+    shotMap = new InterpolatingTreeMap<>(InverseInterpolator.forDouble(), Distancer::interpolate);
+    if (shotRows.isEmpty()) {
       minDistance = 0.0;
       maxDistance = 0.0;
-      minTimeOfFlightSec = 0.0;
-      maxTimeOfFlightSec = 0.0;
     } else {
-      minDistance = rows.get(0).d;
-      maxDistance = rows.get(rows.size() - 1).d;
-      minTimeOfFlightSec = Double.POSITIVE_INFINITY;
-      maxTimeOfFlightSec = Double.NEGATIVE_INFINITY;
+      minDistance = shotRows.get(0).d;
+      maxDistance = shotRows.get(shotRows.size() - 1).d;
     }
 
-    for (var r : rows) {
+    for (var r : shotRows) {
       shotMap.put(r.d, new Distancer(r.hoodDeg, r.rps, r.tof));
-      minTimeOfFlightSec = Math.min(minTimeOfFlightSec, r.tof);
-      maxTimeOfFlightSec = Math.max(maxTimeOfFlightSec, r.tof);
     }
+  }
+
+  // Robot code can't write to the deploy directory on the RIO, so tuned tables go to
+  // /home/lvuser/shot_table.json there. In sim they go straight into src/main/deploy.
+  private static File getTunedTableFile() {
+    return Constants.currentMode == Constants.Mode.REAL
+        ? new File(Filesystem.getOperatingDirectory(), SHOT_TABLE_FILE)
+        : new File(Filesystem.getDeployDirectory(), SHOT_TABLE_FILE);
+  }
+
+  /**
+   * Adds a tuned row, replacing any row within 10 cm, and uses it immediately. Time of flight is
+   * carried over from the current table. Writes the whole table out and returns the file; the
+   * in-memory table is updated even if the write throws.
+   */
+  public static File saveTunedRow(double distanceMeters, double hoodDeg, double flywheelRps)
+      throws IOException {
+    Distancer current = getShotForDistance(distanceMeters);
+
+    Distancer.Row row = new Distancer.Row();
+    row.d = Math.round(distanceMeters * 100.0) / 100.0;
+    row.hoodDeg = hoodDeg;
+    row.rps = flywheelRps;
+    row.tof = current != null ? Math.round(current.tofSec() * 1000.0) / 1000.0 : 0.0;
+
+    shotRows.removeIf(r -> Math.abs(r.d - row.d) < SAME_ROW_TOLERANCE_METERS);
+    shotRows.add(row);
+    rebuildShotMap();
+
+    System.out.printf(
+        "[ShotTable] {\"d\": %.2f, \"hoodDeg\": %.2f, \"rps\": %.2f, \"tof\": %.3f}%n",
+        row.d, row.hoodDeg, row.rps, row.tof);
+    File file = getTunedTableFile();
+    Distancer.saveRows(file, shotRows);
+    return file;
+  }
+
+  public ShootingParameters getParameters(Pose2d robotPose, Translation2d robotToTurret) {
+    return getParameters(robotPose, new ChassisSpeeds(), getHubTranslation(), robotToTurret);
+  }
+
+  public ShootingParameters getParameters(
+      Pose2d robotPose, Translation2d target, Translation2d robotToTurret) {
+    return getParameters(robotPose, new ChassisSpeeds(), target, robotToTurret);
   }
 
   public ShootingParameters getParameters(
       Pose2d robotPose, ChassisSpeeds fieldVelocity, Translation2d robotToTurret) {
-    return getParameters(robotPose, fieldVelocity, hubTranslation, robotToTurret);
+    return getParameters(robotPose, fieldVelocity, getHubTranslation(), robotToTurret);
   }
 
   public ShootingParameters getParameters(
@@ -84,90 +129,105 @@ public class GetAdjustedShot {
       ChassisSpeeds fieldVelocity,
       Translation2d target,
       Translation2d robotToTurret) {
-    // Turret position on the field (robot pose + turret offset)
-    Pose2d turretPosition = robotPose.transformBy(new Transform2d(robotToTurret, new Rotation2d()));
+    Pose2d turretPosition = robotPose.transformBy(new Transform2d(robotToTurret, Rotation2d.kZero));
     double turretToTargetDistance = target.getDistance(turretPosition.getTranslation());
 
-    // Turret point velocity in FIELD coordinates (robot linear + omega cross r)
-    double robotAngle = robotPose.getRotation().getRadians();
-    double turretVelocityX =
-        fieldVelocity.vxMetersPerSecond
-            + fieldVelocity.omegaRadiansPerSecond
-                * (robotToTurret.getY() * Math.cos(robotAngle)
-                    - robotToTurret.getX() * Math.sin(robotAngle));
-    double turretVelocityY =
-        fieldVelocity.vyMetersPerSecond
-            + fieldVelocity.omegaRadiansPerSecond
-                * (robotToTurret.getX() * Math.cos(robotAngle)
-                    - robotToTurret.getY() * Math.sin(robotAngle));
+    Distancer initialShot = getShotForDistance(turretToTargetDistance);
+    if (initialShot == null) {
+      return new ShootingParameters(
+          false, turretPosition.getRotation(), 0.0, 0.0, 0.0, "shot table is empty");
+    }
 
-    // Time-of-flight from distance (plus extra latency)
-    Distancer interpolatedForTof = shotMap.get(turretToTargetDistance);
-    double timeOfFlight = interpolatedForTof.tofSec() + shotExtraLatencySec;
+    Translation2d turretVelocityField =
+        getTurretFieldVelocity(robotPose, fieldVelocity, robotToTurret);
+    Translation2d lookaheadTurretTranslation = turretPosition.getTranslation();
+    double lookaheadDistance = turretToTargetDistance;
 
-    // Lookahead turret position (where the turret will be when the shot lands,
-    // assuming constant velocity)
-    double offsetX = turretVelocityX * timeOfFlight;
-    double offsetY = turretVelocityY * timeOfFlight;
-    Pose2d lookaheadPose =
-        new Pose2d(
-            turretPosition.getTranslation().plus(new Translation2d(offsetX, offsetY)),
-            turretPosition.getRotation());
-    double lookaheadTurretToTargetDistance = target.getDistance(lookaheadPose.getTranslation());
+    for (int i = 0; i < LOOKAHEAD_ITERATIONS; i++) {
+      Distancer shotForDistance = getShotForDistance(lookaheadDistance);
+      if (shotForDistance == null) {
+        return new ShootingParameters(
+            false, turretPosition.getRotation(), 0.0, 0.0, 0.0, "shot table is empty");
+      }
 
-    // Aim at target from lookahead position (FIELD), then convert to ROBOT-relative
-    // for your turret setpoint
-    Rotation2d turretAngleField = target.minus(lookaheadPose.getTranslation()).getAngle();
+      double timeOfFlightSecs = shotForDistance.tofSec() + SHOT_EXTRA_LATENCY_SECS;
+      lookaheadTurretTranslation =
+          turretPosition
+              .getTranslation()
+              .plus(
+                  new Translation2d(
+                      turretVelocityField.getX() * timeOfFlightSecs,
+                      turretVelocityField.getY() * timeOfFlightSecs));
+      lookaheadDistance = target.getDistance(lookaheadTurretTranslation);
+    }
+
+    Distancer interpolatedShot = getShotForDistance(lookaheadDistance);
+    if (interpolatedShot == null) {
+      return new ShootingParameters(
+          false, turretPosition.getRotation(), 0.0, 0.0, 0.0, "shot table is empty");
+    }
+
+    Rotation2d turretAngleField = target.minus(lookaheadTurretTranslation).getAngle();
     Rotation2d turretAngleRobot = turretAngleField.minus(robotPose.getRotation());
+    double turretVelocity = calculateTurretVelocity(turretAngleRobot);
 
-    // Hood & flywheel from lookahead distance
-    Distancer interpolatedShot = shotMap.get(lookaheadTurretToTargetDistance);
-    double hoodAngleDeg = interpolatedShot.hoodAngleDeg();
+    return new ShootingParameters(
+        true,
+        turretAngleRobot,
+        turretVelocity,
+        interpolatedShot.hoodAngleDeg(),
+        interpolatedShot.flywheelRps(),
+        "");
+  }
 
-    // Velocity estimates (filtered)
-    if (lastTurretAngle == null) lastTurretAngle = turretAngleRobot;
+  private Translation2d getTurretFieldVelocity(
+      Pose2d robotPose, ChassisSpeeds fieldVelocity, Translation2d robotToTurret) {
+    Translation2d turretOffsetField = robotToTurret.rotateBy(robotPose.getRotation());
+    double rotationalVelocityX = -fieldVelocity.omegaRadiansPerSecond * turretOffsetField.getY();
+    double rotationalVelocityY = fieldVelocity.omegaRadiansPerSecond * turretOffsetField.getX();
+
+    return new Translation2d(
+        fieldVelocity.vxMetersPerSecond + rotationalVelocityX,
+        fieldVelocity.vyMetersPerSecond + rotationalVelocityY);
+  }
+
+  private double calculateTurretVelocity(Rotation2d turretAngleRobot) {
+    if (lastTurretAngle == null) {
+      lastTurretAngle = turretAngleRobot;
+    }
 
     double turretVelocity =
         turretAngleFilter.calculate(
             turretAngleRobot.minus(lastTurretAngle).getRadians() / Constants.loopPeriodSecs);
-
     lastTurretAngle = turretAngleRobot;
-
-    boolean isDistanceValid =
-        lookaheadTurretToTargetDistance >= minDistance
-            && lookaheadTurretToTargetDistance <= maxDistance;
-    String invalidReason =
-        isDistanceValid
-            ? ""
-            : String.format(
-                "lookahead distance %.2f m is outside shot table range [%.2f, %.2f] m",
-                lookaheadTurretToTargetDistance, minDistance, maxDistance);
-
-    ShootingParameters params =
-        new ShootingParameters(
-            isDistanceValid,
-            turretAngleRobot,
-            turretVelocity,
-            hoodAngleDeg,
-            interpolatedShot.flywheelRps(),
-            invalidReason);
-    return params;
+    return turretVelocity;
   }
 
-  public double getTimeOfFlight(double distance) {
-    return shotMap.get(distance).tofSec();
+  /** Returns the table's hood/flywheel/tof for a distance, or null if the table is empty. */
+  public static Distancer getTableShot(double distanceMeters) {
+    return getShotForDistance(distanceMeters);
   }
 
-  public static double getMinTimeOfFlight() {
-    return minTimeOfFlightSec + shotExtraLatencySec;
+  private static Distancer getShotForDistance(double distance) {
+    if (shotRows.isEmpty()) {
+      return null;
+    }
+    if (shotRows.size() == 1) {
+      return Distancer.fromRow(shotRows.get(0));
+    }
+    if (distance < minDistance) {
+      return interpolateBetweenRows(shotRows.get(0), shotRows.get(1), distance);
+    }
+    if (distance > maxDistance) {
+      return interpolateBetweenRows(
+          shotRows.get(shotRows.size() - 2), shotRows.get(shotRows.size() - 1), distance);
+    }
+    return shotMap.get(distance);
   }
 
-  public static double getMaxTimeOfFlight() {
-    return maxTimeOfFlightSec + shotExtraLatencySec;
-  }
-
-  public void clearShootingParameters() {
-    // Shot parameters are recomputed on every request. This method remains as a no-op so
-    // existing callers do not need to change.
+  private static Distancer interpolateBetweenRows(
+      Distancer.Row start, Distancer.Row end, double distance) {
+    double t = (distance - start.d) / (end.d - start.d);
+    return Distancer.fromRow(start).interpolate(Distancer.fromRow(end), t);
   }
 }

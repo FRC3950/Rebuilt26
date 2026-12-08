@@ -2,42 +2,37 @@ package frc.robot.subsystems.turret.turret_base;
 
 import static frc.robot.Constants.SubsystemConstants.Turret.*;
 
+import com.revrobotics.REVLibError;
 import com.revrobotics.ResetMode;
 import com.revrobotics.servohub.ServoChannel;
 import com.revrobotics.servohub.ServoHub;
 import com.revrobotics.servohub.config.ServoChannelConfig;
 import com.revrobotics.servohub.config.ServoHubConfig;
 import edu.wpi.first.math.MathUtil;
+import java.util.function.Function;
 
 public class Hood {
   private static ServoHub hoodServoHub;
 
   private final ServoChannel hoodServo;
+  private final EnableState enableState;
+  private final boolean invertPulseDirection;
   private double lastSetpointDeg = minHoodAngle;
   private double positionDeg = minHoodAngle;
 
   public Hood(ServoChannel.ChannelId hoodChannelId) {
     hoodServo = getConfiguredHoodServoHub().getServoChannel(hoodChannelId);
+    enableState = new EnableState(hoodServo::setEnabled);
+    invertPulseDirection = hoodChannelId == HOOD_SERVO_CHANNEL_2;
     initializeAtMinimum();
   }
 
   public void setAngleDeg(double hoodAngleDeg) {
     double clampedHoodAngleDeg = MathUtil.clamp(hoodAngleDeg, minHoodAngle, maxHoodAngle);
-    hoodServo.setPulseWidth(hoodAngleToPulseWidthUs(clampedHoodAngleDeg));
+    hoodServo.setPulseWidth(hoodAngleToPulseWidthUs(clampedHoodAngleDeg, invertPulseDirection));
+    enableState.setEnabled(true);
     lastSetpointDeg = clampedHoodAngleDeg;
-  }
-
-  public void hoodDown() {
-    setAngleDeg(minHoodAngle);
-  }
-
-  public void periodic() {
-    double measuredHoodAngleDeg = pulseWidthUsToHoodAngleDeg(hoodServo.getPulseWidth());
-    if (!Double.isFinite(measuredHoodAngleDeg)) {
-      measuredHoodAngleDeg = lastSetpointDeg;
-    }
-
-    positionDeg = measuredHoodAngleDeg;
+    positionDeg = clampedHoodAngleDeg;
   }
 
   public double getPositionDeg() {
@@ -48,13 +43,18 @@ public class Hood {
     return lastSetpointDeg;
   }
 
+  public void stop() {
+    // Disable position pulses; retain the configured power behavior while disabled.
+    enableState.setEnabled(false);
+  }
+
   private void initializeAtMinimum() {
     lastSetpointDeg = minHoodAngle;
     positionDeg = minHoodAngle;
 
-    hoodServo.setEnabled(true);
+    enableState.setEnabled(true);
     hoodServo.setPowered(true);
-    hoodServo.setPulseWidth(HOOD_SERVO_MIN_PULSE_US);
+    hoodServo.setPulseWidth(hoodAngleToPulseWidthUs(minHoodAngle, invertPulseDirection));
   }
 
   private static synchronized ServoHub getConfiguredHoodServoHub() {
@@ -80,7 +80,7 @@ public class Hood {
     return hoodServoHub;
   }
 
-  private static int hoodAngleToPulseWidthUs(double hoodAngleDeg) {
+  private static int hoodAngleToPulseWidthUs(double hoodAngleDeg, boolean invertPulseDirection) {
     double clampedHoodAngleDeg = MathUtil.clamp(hoodAngleDeg, minHoodAngle, maxHoodAngle);
     double hoodAngleRangeDeg = maxHoodAngle - minHoodAngle;
     int servoPulseRangeUs = HOOD_SERVO_MAX_PULSE_US - HOOD_SERVO_MIN_PULSE_US;
@@ -89,20 +89,28 @@ public class Hood {
     }
 
     double t = (clampedHoodAngleDeg - minHoodAngle) / hoodAngleRangeDeg;
+    if (invertPulseDirection) {
+      t = 1.0 - t;
+    }
     int pulseUs = (int) Math.round(HOOD_SERVO_MIN_PULSE_US + t * servoPulseRangeUs);
     return Math.max(HOOD_SERVO_MIN_PULSE_US, Math.min(HOOD_SERVO_MAX_PULSE_US, pulseUs));
   }
 
-  private static double pulseWidthUsToHoodAngleDeg(int pulseWidthUs) {
-    double hoodAngleRangeDeg = maxHoodAngle - minHoodAngle;
-    int servoPulseRangeUs = HOOD_SERVO_MAX_PULSE_US - HOOD_SERVO_MIN_PULSE_US;
-    if (hoodAngleRangeDeg <= 0.0 || servoPulseRangeUs <= 0) {
-      return minHoodAngle;
+  /** Skips redundant successful writes; a failed write leaves the state unknown. */
+  static final class EnableState {
+    private final Function<Boolean, REVLibError> writeEnabled;
+    private Boolean lastSuccessfulEnabled;
+
+    EnableState(Function<Boolean, REVLibError> writeEnabled) {
+      this.writeEnabled = writeEnabled;
     }
 
-    int clampedPulseUs =
-        Math.max(HOOD_SERVO_MIN_PULSE_US, Math.min(HOOD_SERVO_MAX_PULSE_US, pulseWidthUs));
-    double t = (double) (clampedPulseUs - HOOD_SERVO_MIN_PULSE_US) / servoPulseRangeUs;
-    return minHoodAngle + t * hoodAngleRangeDeg;
+    void setEnabled(boolean enabled) {
+      if (lastSuccessfulEnabled != null && lastSuccessfulEnabled == enabled) {
+        return;
+      }
+
+      lastSuccessfulEnabled = writeEnabled.apply(enabled) == REVLibError.kOk ? enabled : null;
+    }
   }
 }

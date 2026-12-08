@@ -1,6 +1,8 @@
 package frc.robot.subsystems.turret.turret_base;
 
 import static frc.robot.Constants.SubsystemConstants.Turret.flywheelGearRatio;
+import static frc.robot.Constants.SubsystemConstants.Turret.maxFlywheelRps;
+import static frc.robot.Constants.SubsystemConstants.Turret.minFlywheelRps;
 
 import com.ctre.phoenix6.CANBus;
 import com.ctre.phoenix6.configs.TalonFXConfiguration;
@@ -8,13 +10,14 @@ import com.ctre.phoenix6.controls.Follower;
 import com.ctre.phoenix6.controls.VelocityVoltage;
 import com.ctre.phoenix6.hardware.TalonFX;
 import com.ctre.phoenix6.signals.MotorAlignmentValue;
+import edu.wpi.first.math.MathUtil;
 
 public class Flywheels {
   private final TalonFX flywheel;
   private final TalonFX flywheelFollower;
 
-  private double lastSetpointRps = 0.0;
   private final VelocityVoltage velocityVoltage = new VelocityVoltage(0);
+  private double targetRps = 0.0;
 
   public Flywheels(
       int flywheelID, TalonFXConfiguration flywheelConfig, int flywheelFollowerID, CANBus canbus) {
@@ -22,41 +25,41 @@ public class Flywheels {
     flywheelFollower = new TalonFX(flywheelFollowerID, canbus);
 
     flywheel.getConfigurator().apply(flywheelConfig);
+    // Configs are per-device: a follower copies the leader's output, not its neutral mode or
+    // current limits. Its invert comes from the leader plus MotorAlignmentValue below.
+    flywheelFollower.getConfigurator().apply(flywheelConfig);
     flywheelFollower.setControl(new Follower(flywheelID, MotorAlignmentValue.Opposed));
   }
 
   public void setTargetRps(double flywheelSpeedRps) {
-    lastSetpointRps = flywheelSpeedRps;
-    double targetVel = flywheelSpeedRps * flywheelGearRatio;
-    flywheel.setControl(velocityVoltage.withVelocity(targetVel));
-  }
-
-  public void stop() {
-    flywheel.set(0.0);
-    lastSetpointRps = 0.0;
-  }
-
-  public void zeroPosition() {
-    flywheel.setPosition(0.0);
-  }
-
-  public double getPositionRot() {
-    return flywheel.getPosition().getValueAsDouble();
+    targetRps = MathUtil.clamp(flywheelSpeedRps, minFlywheelRps, maxFlywheelRps);
+    double targetVel = targetRps * flywheelGearRatio;
+    flywheel.setControl(
+        velocityVoltage.withVelocity(
+            MathUtil.clamp(
+                targetVel,
+                minFlywheelRps * flywheelGearRatio,
+                maxFlywheelRps * flywheelGearRatio)));
   }
 
   public double getVelocityRps() {
     return flywheel.getVelocity().getValueAsDouble();
   }
 
-  public double getSetpointRps() {
-    return lastSetpointRps;
-  }
-
-  public double getFollowerPositionRot() {
-    return flywheelFollower.getPosition().getValueAsDouble();
+  public double getMeasuredVelocityRps() {
+    return getVelocityRps();
   }
 
   public double getFollowerVelocityRps() {
     return flywheelFollower.getVelocity().getValueAsDouble();
+  }
+
+  public double getTargetRps() {
+    return targetRps;
+  }
+
+  public void stop() {
+    targetRps = 0.0;
+    flywheel.stopMotor();
   }
 }
